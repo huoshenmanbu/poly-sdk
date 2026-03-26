@@ -56,6 +56,11 @@
 | [guides/copy-trading.md](guides/copy-trading.md) | Copy trading analysis and implementation |
 | [arb/arbitrage.md](arb/arbitrage.md) | Arbitrage mechanics and calculation |
 
+### For Bot Builders - Strategy Knowledge
+| Document | Description |
+|----------|-------------|
+| [strategies/poly-market-bot-earning-knowledge-base.md](strategies/poly-market-bot-earning-knowledge-base.md) | 赚钱策略内核（套利/DipArb/SmartMoney）+ 风控与验证框架 |
+
 ### For Contributors - SDK Architecture
 
 | Document | Description |

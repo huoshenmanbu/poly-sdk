@@ -107,7 +107,55 @@ export type {
   ParsedTrade,
   TokenPosition,
   UserPeriodStats,
+  // High win rate wallet discovery
+  HighWinRateBotMode,
+  HighWinRateWalletEntry,
+  HighWinRateWalletEntryScored,
+  GetHighWinRateWalletsOptions,
+  GetHighWinRateWalletsResult,
+  GetTargetWalletQualityStatsOptions,
+  TargetWalletQualityStats,
 } from './services/wallet-service.js';
+
+export {
+  computePnlConcentration,
+  computeWinRate,
+  computeTotalRealizedPnl,
+  computeMaxConsecutiveLossesChrono,
+  computeRollingStability,
+} from './core/wallet-quality-metrics.js';
+export type {
+  ClosedPnlRow,
+  PnlConcentrationMetrics,
+  RollingStabilityMetrics,
+} from './core/wallet-quality-metrics.js';
+export { simulateCopyOnClosedPositions } from './core/copy-trade-sim.js';
+export type { CopyTradeSimOptions, CopyTradeSimResult } from './core/copy-trade-sim.js';
+
+export type {
+  WalletBotLikelihood,
+  WalletBotSignals,
+  WalletBotFilterOptions,
+  WalletBotFilterPreset,
+  WalletBotFilterResolved,
+} from './core/wallet-bot-filter.js';
+export {
+  computeIntervalStdDev,
+  computePreciseDecimalRatio,
+  computeHourEntropy,
+  computeTradesPerDay,
+  computeDistinctMarketsInPeakWindow,
+  computeMarketsPerActiveDay,
+  computeRepeatUsdcTop1Share,
+  computeWeekdayEntropy,
+  computeSideAlternationRate,
+  computeWalletBotSignals,
+  computeExtendedBotComposite,
+  computeBotScore,
+  mergeWalletBotFilterOptions,
+  WALLET_BOT_FILTER_PRESETS,
+  DEFAULT_WALLET_BOT_OPTIONS,
+} from './core/wallet-bot-filter.js';
 
 export { MarketService, getIntervalMs as getIntervalMsService } from './services/market-service.js';
 export type { ResolvedMarketTokens } from './services/market-service.js';
@@ -399,6 +447,30 @@ export type {
   RewardsSummary,
   TopRewardMarket,
 } from './services/trading-service.js';
+
+// Reward market maker — Phase 1 (single rewards market, dual BUY quotes)
+export { RewardMarketMakerPhase1 } from './strategies/reward-market-maker/reward-market-maker-phase1.js';
+export type { RewardMmDeps } from './strategies/reward-market-maker/reward-market-maker-phase1.js';
+export type {
+  RewardMarketMakerPhase1Config,
+  RewardMmPhase,
+  SelectedRewardMarket,
+  PlannedQuotes,
+  CycleTelemetry,
+  RewardMmLogger,
+} from './strategies/reward-market-maker/types.js';
+
+// SmartMoney Position Follow — Phase 1 (portfolio delta, 5-phase loop)
+export { SmartMoneyPositionFollowPhase1 } from './strategies/smart-money-position-follow/smart-money-position-follow-phase1.js';
+export type { SmPfDeps } from './strategies/smart-money-position-follow/smart-money-position-follow-phase1.js';
+export type {
+  SmartMoneyPositionFollowPhase1Config,
+  SmPfPhase,
+  AssetPositionSnapshot,
+  PlannedAdjustment,
+  CycleTelemetry as SmPfCycleTelemetry,
+  SmPfLogger,
+} from './strategies/smart-money-position-follow/types.js';
 
 // RelayerService - Gasless on-chain operations via Polymarket Builder Relayer
 export { RelayerService, RelayerState } from './services/relayer-service.js';

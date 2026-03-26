@@ -58,6 +58,25 @@ npx tsx scripts/smart-money/03-test-service.ts
 
 ---
 
+### 🔎 高胜率地址筛选（只读，无需私钥）
+
+#### 08-screen-high-win-rate-2m.ts
+从**月榜**拉候选，按**近 60 天已平仓**计算胜率，并 `exclude` bot。
+
+```bash
+pnpm exec tsx scripts/smart-money/08-screen-high-win-rate-2m.ts
+```
+
+**功能**：
+- `qualityStatsOptions.windowDays: 60`、`closedLimit: 400`
+- 输出 `console.table` + JSON，便于复制 `address` 到 Phase1
+
+**适合**：跟单前筛一轮聪明钱
+
+详见：`docs/smart-money-filter.md`「近两个月高胜率」
+
+---
+
 ### 🤖 跟单测试（需要私钥）
 
 #### 04-auto-copy-simple.ts
@@ -182,6 +201,7 @@ PRIVATE_KEY=0x... npx tsx scripts/smart-money/07-e2e.ts
 
 | 脚本 | 监控 | 跟单 | 下单 | 资金 | 用途 |
 |------|------|------|------|------|------|
+| 08 | ❌ | ❌ | ❌ | ❌ | 高胜率地址筛选（2 个月窗口） |
 | 01 | ✅ | ❌ | ❌ | ❌ | 验证历史数据 |
 | 02 | ✅ | ❌ | ❌ | ❌ | 验证轮询机制 |
 | 03 | ✅ | ✅ | ❌ | ❌ | 验证服务功能 |

@@ -32,3 +32,6 @@ coverage/
 .cache/
 *.tsbuildinfo
 .mcp.json.test-creds.json
+
+# Local temp files
+.tmp/

@@ -33,7 +33,9 @@
     "example:ctf": "tsx examples/10-ctf-operations.ts",
     "example:live-arb": "tsx examples/11-live-arbitrage-scan.ts",
     "example:trending-arb": "tsx examples/12-trending-arb-monitor.ts",
-    "example:arb-service": "tsx examples/13-arbitrage-service.ts"
+    "example:arb-service": "tsx examples/13-arbitrage-service.ts",
+    "script:reward-mm": "tsx scripts/reward-mm/run-phase1.ts",
+    "script:sm-pf": "tsx scripts/smart-money-pf/run-phase1.ts"
   },
   "keywords": [
     "polymarket",
@@ -61,6 +63,7 @@
     "bottleneck": "^2.19.5",
     "ethers": "5",
     "isomorphic-ws": "^5.0.0",
+    "undici": "^6.21.3",
     "ws": "^8.18.3"
   },
   "devDependencies": {

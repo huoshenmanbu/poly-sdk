@@ -22,6 +22,30 @@ import {
 import { SubgraphClient, OrderFilledEvent } from '../clients/subgraph.js';
 import type { UnifiedCache } from '../core/unified-cache.js';
 import { CACHE_TTL } from '../core/unified-cache.js';
+import {
+  computeWalletBotSignals,
+  computeBotScore,
+  mergeWalletBotFilterOptions,
+} from '../core/wallet-bot-filter.js';
+import type {
+  WalletBotLikelihood,
+  WalletBotFilterOptions,
+  WalletBotFilterPreset,
+  WalletBotSignals,
+} from '../core/wallet-bot-filter.js';
+import { runConcurrent, withTimeout } from '../core/concurrent.js';
+import { simulateCopyOnClosedPositions } from '../core/copy-trade-sim.js';
+import type { CopyTradeSimOptions, CopyTradeSimResult } from '../core/copy-trade-sim.js';
+import {
+  computeMaxConsecutiveLossesChrono,
+  computePnlConcentration,
+  computeRollingStability,
+  computeTotalRealizedPnl,
+  computeWinRate,
+  type ClosedPnlRow,
+  type PnlConcentrationMetrics,
+  type RollingStabilityMetrics,
+} from '../core/wallet-quality-metrics.js';
 
 // ===== Time Period Types =====
 
@@ -209,6 +233,148 @@ export interface SellActivityResult {
   shouldExit: boolean;
 }
 
+// ===== High Win Rate Wallet Discovery =====
+
+/**
+ * Bot handling strategy for high win rate wallet discovery.
+ * - 'include': Return all wallets without bot scoring.
+ * - 'exclude': Run bot scoring and remove likely bots.
+ * - 'separate': Run bot scoring and split into human/bot lists.
+ */
+export type HighWinRateBotMode = 'include' | 'exclude' | 'separate';
+
+/** Single entry in a high win rate wallet result. */
+export interface HighWinRateWalletEntry {
+  address: string;
+  winRate: number;
+  totalClosed: number;
+  totalRealizedPnl: number;
+  maxConsecutiveLosses: number;
+  /** PnL from leaderboard (may cover only the period, not all-time). */
+  pnl: number;
+  volume: number;
+  userName?: string;
+  profileImage?: string;
+  /** Populated when botMode is 'exclude' or 'separate'. */
+  isLikelyBot?: boolean;
+  botScore?: number;
+  /** When quality stats request concentration / rolling / sim. */
+  pnlConcentration?: PnlConcentrationMetrics;
+  rollingStability?: RollingStabilityMetrics;
+  copySim?: CopyTradeSimResult;
+  /** Echo of time window used for primary winRate/totalClosed fields. */
+  qualityWindowNote?: { windowDays?: number; closedAfterMs?: number };
+}
+
+/** Options for extended closed-position quality stats (see `getTargetWalletQualityStats`). */
+export interface GetTargetWalletQualityStatsOptions {
+  /** Max closed positions to fetch from API (default 200). */
+  closedLimit?: number;
+  /** Only positions with timestamp >= this (Unix ms). */
+  closedAfterMs?: number;
+  /** Shorthand: last N calendar days from now. */
+  windowDays?: number;
+  /**
+   * Compare win rate in [now-bucketDays, now] vs [now-2*bucketDays, now-bucketDays].
+   * Uses the full fetched sample (up to closedLimit), not only windowDays slice.
+   */
+  rollingBucketDays?: number;
+  /** Minimum closes per bucket to treat stability score as meaningful (default 5). */
+  minClosedPerRollingBucket?: number;
+  /** Compute PnL concentration (default true). */
+  includePnlConcentration?: boolean;
+  /** Attach deterministic copy PnL simulation on the same rows as primary stats. */
+  includeCopySim?: boolean;
+  copySim?: CopyTradeSimOptions;
+}
+
+/** Result of `getTargetWalletQualityStats` (backward compatible superset). */
+export interface TargetWalletQualityStats {
+  winRate: number;
+  maxConsecutiveLosses: number;
+  totalClosed: number;
+  totalRealizedPnl: number;
+  pnlConcentration?: PnlConcentrationMetrics;
+  rollingStability?: RollingStabilityMetrics;
+  copySim?: CopyTradeSimResult;
+  qualityWindowNote?: { windowDays?: number; closedAfterMs?: number };
+}
+
+export interface GetHighWinRateWalletsOptions {
+  /** Leaderboard time period (default 'month'). */
+  period?: TimePeriod;
+  /** Min win rate [0–1] (default 0.6). */
+  minWinRate?: number;
+  /** Min closed positions to consider (default 50). */
+  minClosedPositions?: number;
+  /**
+   * Number of leaderboard candidates to fetch (default 50, API max per page 50).
+   *
+   * **API call budget (worst case with full closed-position history):**
+   * - `botMode: 'include'`:  1 + leaderboardLimit × 4 (quality pagination) ≈ 201 calls for N=50.
+   * - `botMode: 'exclude'/'separate'`: 1 + N×4 + K (bot scoring per qualified wallet K≤N) ≈ 251 max.
+   * - Polymarket Data API rate limit: ~300 req/min. Use small N (5–10) for first integration runs.
+   */
+  leaderboardLimit?: number;
+  /** Leaderboard category (default 'OVERALL'). */
+  category?: LeaderboardCategory;
+  /** Bot handling strategy (default 'include'). */
+  botMode?: HighWinRateBotMode;
+  /**
+   * Bot scoring preset layered on defaults before `botScoreThreshold` (if provided).
+   * When omitted and `botMode` is `exclude` or `separate`, defaults to **`leaderboardStrict`**
+   * (tighter screen). When `botMode` is `include`, ignored.
+   */
+  botFilterPreset?: WalletBotFilterPreset;
+  /**
+   * `isLikelyBot` cutoff: `botScore >= scoreThreshold`.
+   * If omitted, the active **preset**'s `scoreThreshold` applies (e.g. `leaderboardStrict` ≈ 0.5).
+   * Pass explicitly (e.g. `0.6`) to restore legacy behavior with a strict preset's other tunings.
+   */
+  botScoreThreshold?: number;
+  /** Concurrent quality stat / bot-score requests (default 5, must be ≥ 1). */
+  concurrency?: number;
+  /**
+   * Per-request timeout in milliseconds for quality-stats and bot-score calls.
+   * When set, each individual API call is raced against this deadline.
+   * Timed-out calls are treated as failures (skipped with a warn log).
+   * Recommended for integration tests: 10_000 (10s).
+   */
+  timeoutMs?: number;
+  /**
+   * Forwarded to `getTargetWalletQualityStats` (windowing, concentration, rolling stability, copy sim).
+   */
+  qualityStatsOptions?: GetTargetWalletQualityStatsOptions;
+  /**
+   * Drop wallets where `pnlConcentration.top1PositiveShare` exceeds this (0–1].
+   * Requires `qualityStatsOptions.includePnlConcentration !== false` (default).
+   */
+  maxTop1PositiveShare?: number;
+  /**
+   * Require `rollingStability.score >=` this (0–1]. Only applies when
+   * `qualityStatsOptions.rollingBucketDays` is set and stability is computed.
+   */
+  minRollingStabilityScore?: number;
+  /**
+   * Require `copySim.followerNetPnl >=` this when copy sim is enabled.
+   */
+  minCopySimFollowerPnl?: number;
+}
+
+/**
+ * Entry with bot score fields always populated.
+ * Returned by 'exclude' and 'separate' botModes.
+ */
+export interface HighWinRateWalletEntryScored extends HighWinRateWalletEntry {
+  isLikelyBot: boolean;
+  botScore: number;
+}
+
+export type GetHighWinRateWalletsResult =
+  | { mode: 'include'; wallets: HighWinRateWalletEntry[] }
+  | { mode: 'exclude'; wallets: HighWinRateWalletEntryScored[] }
+  | { mode: 'separate'; human: HighWinRateWalletEntryScored[]; bot: HighWinRateWalletEntryScored[] };
+
 export class WalletService {
   constructor(
     private dataApi: DataApiClient,
@@ -272,6 +438,141 @@ export class WalletService {
       tradeCount: activities.filter((a) => a.type === 'TRADE').length,
       smartScore: this.calculateSmartScore(positions, activities),
       lastActiveAt: lastActivity ? new Date(lastActivity.timestamp) : new Date(0),
+    };
+  }
+
+  /**
+   * Get target wallet quality stats for copy-trading filter.
+   * Computes win rate and max consecutive losses from closed positions (chronological streaks).
+   *
+   * @param address - Target wallet address
+   * @param closedLimitOrOptions - Legacy: max closes to fetch. Or options for windowing / concentration / rolling / sim.
+   */
+  async getTargetWalletQualityStats(
+    address: string,
+    closedLimitOrOptions?: number | GetTargetWalletQualityStatsOptions
+  ): Promise<TargetWalletQualityStats> {
+    const opts: GetTargetWalletQualityStatsOptions =
+      typeof closedLimitOrOptions === 'number'
+        ? { closedLimit: closedLimitOrOptions }
+        : { ...closedLimitOrOptions };
+    const closedLimit = opts.closedLimit ?? 200;
+    const now = Date.now();
+
+    const fetched: ClosedPnlRow[] = [];
+    let offset = 0;
+    const page = 50;
+    while (fetched.length < closedLimit) {
+      const batch = await this.dataApi.getClosedPositions(address, {
+        limit: page,
+        offset,
+        sortBy: 'TIMESTAMP',
+        sortDirection: 'DESC',
+      });
+      fetched.push(
+        ...batch.map((p) => ({
+          realizedPnl: p.realizedPnl ?? 0,
+          timestamp: p.timestamp,
+        }))
+      );
+      if (batch.length < page) break;
+      offset += page;
+      if (fetched.length >= closedLimit) break;
+    }
+    const trimmedFetched = fetched.slice(0, closedLimit);
+
+    let forMain: ClosedPnlRow[] = trimmedFetched;
+    if (opts.windowDays != null && opts.windowDays > 0) {
+      const cut = now - opts.windowDays * 86_400_000;
+      forMain = trimmedFetched.filter((r) => r.timestamp >= cut);
+    } else if (opts.closedAfterMs != null) {
+      const after = opts.closedAfterMs;
+      forMain = trimmedFetched.filter((r) => r.timestamp >= after);
+    }
+
+    const chronoAsc = [...forMain].sort((a, b) => a.timestamp - b.timestamp);
+    const totalClosed = forMain.length;
+    const winRate = computeWinRate(forMain);
+    const totalRealizedPnl = computeTotalRealizedPnl(forMain);
+    const maxConsecutiveLosses = computeMaxConsecutiveLossesChrono(chronoAsc);
+
+    const out: TargetWalletQualityStats = {
+      winRate,
+      maxConsecutiveLosses,
+      totalClosed,
+      totalRealizedPnl,
+    };
+
+    const includeConc = opts.includePnlConcentration !== false;
+    if (includeConc && forMain.length > 0) {
+      out.pnlConcentration = computePnlConcentration(forMain);
+    }
+
+    if (opts.rollingBucketDays != null && opts.rollingBucketDays > 0) {
+      out.rollingStability = computeRollingStability(
+        trimmedFetched,
+        opts.rollingBucketDays,
+        now,
+        opts.minClosedPerRollingBucket ?? 5
+      );
+    }
+
+    if (opts.includeCopySim) {
+      out.copySim = simulateCopyOnClosedPositions(forMain, opts.copySim ?? {});
+    }
+
+    if (opts.windowDays != null && opts.windowDays > 0) {
+      out.qualityWindowNote = { windowDays: opts.windowDays };
+    } else if (opts.closedAfterMs != null) {
+      out.qualityWindowNote = { closedAfterMs: opts.closedAfterMs };
+    }
+
+    return out;
+  }
+
+  /**
+   * Get wallet bot likelihood score for copy-trading filter.
+   * Uses Activity TRADE rows: core four signals; optional extended five when `useExtendedSignals`.
+   * Options are merged/sanitized via {@link mergeWalletBotFilterOptions} (safe caps, no NaN).
+   * When insufficient data (< minSample trades), returns insufficientData: true without marking isLikelyBot.
+   *
+   * @param address - Target wallet address
+   * @param options - Filter options (thresholds, limits)
+   */
+  async getWalletBotLikelihoodScore(
+    address: string,
+    options?: WalletBotFilterOptions
+  ): Promise<WalletBotLikelihood> {
+    const opts = mergeWalletBotFilterOptions(options);
+    const activityLimit = opts.useExtendedSignals
+      ? Math.max(opts.activityLimit, opts.activityLimitExtendedMin)
+      : opts.activityLimit;
+    const activities = await this.dataApi.getActivity(address, {
+      type: 'TRADE',
+      limit: activityLimit,
+    });
+
+    const trades = activities.filter((a) => a.type === 'TRADE');
+    const signals: WalletBotSignals = computeWalletBotSignals(activities, opts.crossMarketWindowMs);
+
+    if (trades.length < opts.minSample) {
+      return {
+        address,
+        botScore: 0,
+        isLikelyBot: false,
+        insufficientData: true,
+        signals,
+      };
+    }
+
+    const botScore = computeBotScore(signals, opts);
+    const isLikelyBot = botScore >= opts.scoreThreshold;
+
+    return {
+      address,
+      botScore,
+      isLikelyBot,
+      signals,
     };
   }
 
@@ -1000,6 +1301,175 @@ export class WalletService {
       .sort((a, b) => b[1] - a[1])
       .slice(0, limit)
       .map(([address, tradeCount]) => ({ address, tradeCount }));
+  }
+
+  // ===== High Win Rate Wallet Discovery =====
+
+  /**
+   * Discover high win rate wallets by combining the period leaderboard with
+   * individual quality stats. Optionally scores and filters (or separates)
+   * bot-like wallets.
+   *
+   * @param options - Discovery and filtering options.
+   * @returns A result object whose shape depends on `botMode`.
+   *
+   * @example
+   * // Include everyone (no bot scoring)
+   * const { wallets } = await walletService.getHighWinRateWalletsFromLeaderboard({
+   *   period: 'month', minWinRate: 0.6, minClosedPositions: 50, botMode: 'include',
+   * });
+   *
+   * @example
+   * // Separate into human / bot lists
+   * const { human, bot } = await walletService.getHighWinRateWalletsFromLeaderboard({
+   *   botMode: 'separate',
+   * });
+   */
+  async getHighWinRateWalletsFromLeaderboard(
+    options: GetHighWinRateWalletsOptions = {}
+  ): Promise<GetHighWinRateWalletsResult> {
+    const {
+      period = 'month',
+      minWinRate = 0.6,
+      minClosedPositions = 50,
+      leaderboardLimit = 50,
+      category = 'OVERALL',
+      botMode = 'include',
+      botScoreThreshold,
+      botFilterPreset: botFilterPresetInput,
+      concurrency = 5,
+      timeoutMs,
+      qualityStatsOptions: qualityStatsOptionsInput,
+      maxTop1PositiveShare,
+      minRollingStabilityScore,
+      minCopySimFollowerPnl,
+    } = options;
+
+    const effectiveBotPreset: WalletBotFilterPreset =
+      botFilterPresetInput ?? (botMode !== 'include' ? 'leaderboardStrict' : 'balanced');
+
+    const qualityStatsOptions: GetTargetWalletQualityStatsOptions = {
+      ...(qualityStatsOptionsInput ?? {}),
+    };
+    if (maxTop1PositiveShare != null) {
+      qualityStatsOptions.includePnlConcentration = true;
+    }
+    if (minCopySimFollowerPnl != null) {
+      qualityStatsOptions.includeCopySim = true;
+    }
+
+    // --- Step 1: Fetch leaderboard candidates ---
+    const leaderboardEntries = await this.getLeaderboardByPeriod(period, leaderboardLimit, 'pnl', category);
+    const addresses = leaderboardEntries.map((e) => e.address);
+
+    // --- Step 2: Fetch quality stats concurrently (with batching) ---
+    const qualityResults = await runConcurrent(
+      addresses,
+      async (address) => {
+        try {
+          const statsPromise = this.getTargetWalletQualityStats(address, qualityStatsOptions);
+          const stats = timeoutMs
+            ? await withTimeout(statsPromise, timeoutMs, `getTargetWalletQualityStats(${address})`)
+            : await statsPromise;
+          return { address, stats };
+        } catch (err) {
+          console.warn(`[WalletService] getTargetWalletQualityStats failed for ${address}:`, err);
+          return null;
+        }
+      },
+      concurrency
+    );
+
+    // --- Step 3: Filter by win rate and min closed positions ---
+    const leaderboardMap = new Map(leaderboardEntries.map((e) => [e.address, e]));
+
+    const qualified: HighWinRateWalletEntry[] = [];
+
+    for (const result of qualityResults) {
+      if (!result) continue;
+      const { address, stats } = result;
+      if (stats.winRate < minWinRate || stats.totalClosed < minClosedPositions) continue;
+
+      if (
+        maxTop1PositiveShare != null &&
+        stats.pnlConcentration &&
+        stats.pnlConcentration.top1PositiveShare > maxTop1PositiveShare
+      ) {
+        continue;
+      }
+      if (
+        minRollingStabilityScore != null &&
+        stats.rollingStability &&
+        stats.rollingStability.score < minRollingStabilityScore
+      ) {
+        continue;
+      }
+      if (
+        minCopySimFollowerPnl != null &&
+        stats.copySim &&
+        stats.copySim.followerNetPnl < minCopySimFollowerPnl
+      ) {
+        continue;
+      }
+
+      const lb = leaderboardMap.get(address);
+      qualified.push({
+        address,
+        winRate: stats.winRate,
+        totalClosed: stats.totalClosed,
+        totalRealizedPnl: stats.totalRealizedPnl,
+        maxConsecutiveLosses: stats.maxConsecutiveLosses,
+        pnl: lb?.pnl ?? 0,
+        volume: lb?.volume ?? 0,
+        userName: lb?.userName ?? undefined,
+        profileImage: lb?.profileImage ?? undefined,
+        pnlConcentration: stats.pnlConcentration,
+        rollingStability: stats.rollingStability,
+        copySim: stats.copySim,
+        qualityWindowNote: stats.qualityWindowNote,
+      });
+    }
+
+    // --- Step 4: Bot mode branching ---
+    if (botMode === 'include') {
+      return { mode: 'include', wallets: qualified };
+    }
+
+    // Score bots concurrently for exclude / separate
+    const scored = await runConcurrent<HighWinRateWalletEntry, HighWinRateWalletEntryScored>(
+      qualified,
+      async (entry) => {
+        try {
+          const botPromise = this.getWalletBotLikelihoodScore(entry.address, {
+            preset: effectiveBotPreset,
+            ...(botScoreThreshold !== undefined ? { scoreThreshold: botScoreThreshold } : {}),
+          });
+          const bot = timeoutMs
+            ? await withTimeout(botPromise, timeoutMs, `getWalletBotLikelihoodScore(${entry.address})`)
+            : await botPromise;
+          return { ...entry, isLikelyBot: bot.isLikelyBot, botScore: bot.botScore };
+        } catch (err) {
+          // Conservative default: treat as human on failure to avoid false bot exclusion.
+          console.warn(`[WalletService] getWalletBotLikelihoodScore failed for ${entry.address}:`, err);
+          return { ...entry, isLikelyBot: false, botScore: 0 };
+        }
+      },
+      concurrency
+    );
+
+    const scoredEntries = scored.filter((e): e is HighWinRateWalletEntryScored => e !== null);
+
+    if (botMode === 'exclude') {
+      return {
+        mode: 'exclude',
+        wallets: scoredEntries.filter((e) => !e.isLikelyBot),
+      };
+    }
+
+    // 'separate'
+    const human = scoredEntries.filter((e) => !e.isLikelyBot);
+    const bot = scoredEntries.filter((e) => e.isLikelyBot);
+    return { mode: 'separate', human, bot };
   }
 
   // ===== Sell Detection (Follow Wallet Strategy) =====

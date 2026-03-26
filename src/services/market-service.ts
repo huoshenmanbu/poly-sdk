@@ -1361,11 +1361,14 @@ export class MarketService {
    * Search markets
    */
   async searchMarkets(params: {
+    conditionId?: string;
     active?: boolean;
     closed?: boolean;
     limit?: number;
     offset?: number;
     order?: string;
+    /** Sort direction (true = ascending, false = descending). Default false for volume. */
+    ascending?: boolean;
   }): Promise<GammaMarket[]> {
     if (!this.gammaApi) {
       throw new PolymarketError(ErrorCode.INVALID_CONFIG, 'GammaApiClient is required for market search');

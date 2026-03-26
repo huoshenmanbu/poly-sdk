@@ -276,3 +276,34 @@ async pollSmartMoneyTrades(targetWallets: string[]): Promise<Activity[]> {
 - Data API 限流：300 req/min
 - 如果监控 10 个钱包，5秒轮询 = 120 req/min ✅
 - 如果监控 50 个钱包，需要 10秒轮询 = 300 req/min ⚠️
+
+---
+
+## 聪明钱筛选 + 剔除机器人
+
+基于 research-nex 的可落地设计见：
+
+- **实现指南**：`.tmp/research-nex/poly-smart-money-filter/final_report.md`
+- **引用索引**：`.tmp/research-nex/poly-smart-money-filter/citation_index.md`
+
+**核心结论**（来源：0xIcaruss、Ratio 博客）：
+- **机器人信号**：交易间隔标准差小、usdcSize 精确小数占比高、活动时间规律（24h 均匀）
+- **人类信号**：胜率 60%+、限价单占比 60%+（需 CLOB 数据）、活动有睡眠空档
+- **数据来源**：`getActivity` 的 `timestamp`、`usdcSize` 可用于 bot 评分；`getTargetWalletQualityStats` 用于质量过滤
+
+**实现**：见 [smart-money-filter.md](smart-money-filter.md) — `WalletService.getWalletBotLikelihoodScore`、SmartMoneyPositionFollow `excludeLikelyBots`/`maxBotScore`。
+
+---
+
+## 交叉引用（本文 ↔ 其他文档）
+
+| 你想查… | 读哪里 |
+|--------|--------|
+| **Activity vs Subgraph**、字段对比、轮询间隔、Data API 限流 | **本文** 上文各节 |
+| **Bot 评分**、`getWalletBotLikelihoodScore`、跟单里 `excludeLikelyBots` / `maxBotScore` | [smart-money-filter.md](smart-money-filter.md) |
+| **高胜率地址发现**、`getHighWinRateWalletsFromLeaderboard`、`botMode`、排行榜组合质量统计 | [smart-money-filter.md](smart-money-filter.md)「高胜率钱包发现」 |
+| **已关闭仓位**、胜率/连亏、`getTargetWalletQualityStats`、**PnL 集中度 / 时间分窗 / 滚动稳定性 / 跟单模拟** | [smart-money-filter.md](smart-money-filter.md)「扩展：`getTargetWalletQualityStats`」与「排行榜一步过滤」 |
+| **Closed positions 分页与 API 调用量**、**排行榜发现 burst**、**Phase1 跟单每轮 Data/Gamma 估算** | [smart-money-filter.md](smart-money-filter.md)「限流与 API 调用预算」 |
+| 策略侧知识与复盘 | [strategies/poly-market-bot-earning-knowledge-base.md](strategies/poly-market-bot-earning-knowledge-base.md) |
+
+**依赖关系简述**：跟单执行层主要用本文选的 **Data API `/activity`（+ 可选 Subgraph）** 做成交与延迟监控；**钱包是否值得跟** 的过滤与排序在 **smart-money-filter.md** 中收口（bot + 质量统计 + 可选扩展指标）。
